@@ -1,4 +1,5 @@
 import time
+from streamlit_autorefresh import st_autorefresh
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
