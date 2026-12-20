@@ -43,6 +43,7 @@ def db():
     return sqlite3.connect(DB_FILE, timeout=20)
 
 
+
 def init_db():
     with db() as con:
         con.execute("""
@@ -51,6 +52,7 @@ def init_db():
                 cash REAL NOT NULL
             )
         """)
+
         con.execute("""
             CREATE TABLE IF NOT EXISTS positions (
                 symbol TEXT PRIMARY KEY,
@@ -60,6 +62,7 @@ def init_db():
                 opened TEXT NOT NULL
             )
         """)
+
         con.execute("""
             CREATE TABLE IF NOT EXISTS trades (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -72,14 +75,40 @@ def init_db():
                 time TEXT
             )
         """)
+
+        # Eski işlem tablosunu yeni yapıya uyarla
+        columns = {
+            row[1] for row in
+            con.execute("PRAGMA table_info(trades)").fetchall()
+        }
+
+        required_columns = {
+            "id": "INTEGER",
+            "symbol": "TEXT",
+            "side": "TEXT",
+            "price": "REAL",
+            "qty": "REAL",
+            "fee": "REAL",
+            "pnl": "REAL",
+            "time": "TEXT"
+        }
+
+        for column, data_type in required_columns.items():
+            if column not in columns:
+                con.execute(
+                    f"ALTER TABLE trades ADD COLUMN {column} {data_type}"
+                )
+
         row = con.execute(
             "SELECT cash FROM account WHERE id=1"
         ).fetchone()
+
         if row is None:
             con.execute(
                 "INSERT INTO account (id, cash) VALUES (1, ?)",
                 (INITIAL_BALANCE,)
             )
+
 
 
 def get_cash():
