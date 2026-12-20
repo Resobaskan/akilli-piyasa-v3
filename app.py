@@ -4,590 +4,772 @@ import numpy as np
 import requests
 import sqlite3
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from streamlit_autorefresh import st_autorefresh
 
-st.set_page_config(page_title="Demo V2 Spot", page_icon="🟢", layout="wide")
+# --------------------------------------------------
+# DEMO V2 - BINANCE SPOT
+# Gerçek emir göndermez. API anahtarı kullanmaz.
+# --------------------------------------------------
 
-API = "https://api.binance.com"
-DB = "demo_v2.db"
-START_BALANCE = 1000.0
-FEE = 0.001
-STOP_PERCENT = 0.03
+st.set_page_config(
+    page_title="Demo V2 - Binance Spot",
+    page_icon="🟢",
+    layout="wide"
+)
 
-st.title("🟢 DEMO V2 - BINANCE SPOT")
-st.caption("Sanal otomatik al-sat sistemi | Kaldıraçsız")
+DB_FILE = "demo_v2.db"
+INITIAL_BALANCE = 1000.0
+COMMISSION = 0.001
+STOP_LOSS = 0.03
+MAX_COINS = 150
 
-# Sayfa açıkken 30 saniyede bir yenile
-st_autorefresh(interval=30000, key="refresh")
+BASE_URLS = [
+    "https://data-api.binance.vision",
+    "https://api1.binance.com",
+    "https://api2.binance.com",
+    "https://api.binance.com",
+]
 
-def connect():
-    con = sqlite3.connect(DB, check_same_thread=False)
-    con.row_factory = sqlite3.Row
-    return con
+session = requests.Session()
+session.headers.update({"User-Agent": "DemoV2-PaperTrading/1.0"})
+
+
+# --------------------------------------------------
+# VERİTABANI
+# --------------------------------------------------
+
+def db():
+    return sqlite3.connect(DB_FILE, timeout=20)
+
 
 def init_db():
-    with connect() as con:
+    with db() as con:
         con.execute("""
-        CREATE TABLE IF NOT EXISTS account(
-            id INTEGER PRIMARY KEY,
-            cash REAL,
-            bot INTEGER
-        )""")
+            CREATE TABLE IF NOT EXISTS account (
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                cash REAL NOT NULL
+            )
+        """)
         con.execute("""
-        CREATE TABLE IF NOT EXISTS positions(
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            symbol TEXT UNIQUE,
-            qty REAL,
-            entry REAL,
-            cost REAL,
-            stop REAL,
-            opened TEXT
-        )""")
+            CREATE TABLE IF NOT EXISTS positions (
+                symbol TEXT PRIMARY KEY,
+                entry REAL NOT NULL,
+                qty REAL NOT NULL,
+                cost REAL NOT NULL,
+                opened TEXT NOT NULL
+            )
+        """)
         con.execute("""
-        CREATE TABLE IF NOT EXISTS trades(
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            symbol TEXT,
-            entry REAL,
-            exit REAL,
-            qty REAL,
-            pnl REAL,
-            reason TEXT,
-            opened TEXT,
-            closed TEXT
-        )""")
-        con.execute("""
-        CREATE TABLE IF NOT EXISTS cooldown(
-            symbol TEXT PRIMARY KEY,
-            last_entry REAL
-        )""")
+            CREATE TABLE IF NOT EXISTS trades (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                symbol TEXT,
+                side TEXT,
+                price REAL,
+                qty REAL,
+                fee REAL,
+                pnl REAL,
+                time TEXT
+            )
+        """)
+        row = con.execute(
+            "SELECT cash FROM account WHERE id=1"
+        ).fetchone()
+        if row is None:
+            con.execute(
+                "INSERT INTO account (id, cash) VALUES (1, ?)",
+                (INITIAL_BALANCE,)
+            )
+
+
+def get_cash():
+    with db() as con:
+        row = con.execute(
+            "SELECT cash FROM account WHERE id=1"
+        ).fetchone()
+    return float(row[0])
+
+
+def set_cash(value):
+    with db() as con:
         con.execute(
-            "INSERT OR IGNORE INTO account VALUES(1, ?, 0)",
-            (START_BALANCE,)
+            "UPDATE account SET cash=? WHERE id=1",
+            (float(value),)
         )
 
-init_db()
-
-def get_account():
-    with connect() as con:
-        return dict(con.execute(
-            "SELECT * FROM account WHERE id=1"
-        ).fetchone())
-
-def set_bot(value):
-    with connect() as con:
-        con.execute(
-            "UPDATE account SET bot=? WHERE id=1",
-            (int(value),)
-        )
 
 def get_positions():
-    with connect() as con:
-        return [dict(x) for x in con.execute(
-            "SELECT * FROM positions ORDER BY id"
-        ).fetchall()]
+    with db() as con:
+        rows = con.execute("""
+            SELECT symbol, entry, qty, cost, opened
+            FROM positions ORDER BY opened DESC
+        """).fetchall()
+    return [
+        {
+            "symbol": r[0],
+            "entry": float(r[1]),
+            "qty": float(r[2]),
+            "cost": float(r[3]),
+            "opened": r[4]
+        }
+        for r in rows
+    ]
 
-def get_history():
-    with connect() as con:
-        return [dict(x) for x in con.execute(
-            "SELECT * FROM trades ORDER BY id DESC LIMIT 200"
-        ).fetchall()]
 
-@st.cache_data(ttl=10)
-def get_prices():
-    r = requests.get(
-        API + "/api/v3/ticker/price",
-        timeout=20
+def get_trades():
+    with db() as con:
+        rows = con.execute("""
+            SELECT time, symbol, side, price, qty, fee, pnl
+            FROM trades ORDER BY id DESC LIMIT 100
+        """).fetchall()
+    return rows
+
+
+def open_position(symbol, price, allocation_pct):
+    cash = get_cash()
+    positions = get_positions()
+
+    if any(p["symbol"] == symbol for p in positions):
+        return False, "Bu coin zaten açık pozisyonda."
+
+    if cash <= 0:
+        return False, "Kullanılabilir sanal bakiye yok."
+
+    spend = cash * allocation_pct / 100
+    fee = spend * COMMISSION
+    total_cost = spend + fee
+
+    if total_cost > cash:
+        spend = cash / (1 + COMMISSION)
+        fee = spend * COMMISSION
+        total_cost = spend + fee
+
+    if spend <= 0 or price <= 0:
+        return False, "Geçersiz işlem tutarı."
+
+    qty = spend / price
+    new_cash = cash - total_cost
+
+    with db() as con:
+        con.execute(
+            "UPDATE account SET cash=? WHERE id=1",
+            (new_cash,)
+        )
+        con.execute("""
+            INSERT INTO positions
+            (symbol, entry, qty, cost, opened)
+            VALUES (?, ?, ?, ?, ?)
+        """, (
+            symbol, price, qty, total_cost,
+            datetime.now(timezone.utc).isoformat()
+        ))
+        con.execute("""
+            INSERT INTO trades
+            (symbol, side, price, qty, fee, pnl, time)
+            VALUES (?, 'ALIŞ', ?, ?, ?, 0, ?)
+        """, (
+            symbol, price, qty, fee,
+            datetime.now(timezone.utc).isoformat()
+        ))
+
+    return True, "Demo alış gerçekleşti."
+
+
+def close_position(position, price, reason):
+    if price <= 0:
+        return False
+
+    proceeds_before_fee = position["qty"] * price
+    sell_fee = proceeds_before_fee * COMMISSION
+    proceeds = proceeds_before_fee - sell_fee
+    pnl = proceeds - position["cost"]
+
+    cash = get_cash()
+
+    with db() as con:
+        con.execute(
+            "UPDATE account SET cash=? WHERE id=1",
+            (cash + proceeds,)
+        )
+        con.execute(
+            "DELETE FROM positions WHERE symbol=?",
+            (position["symbol"],)
+        )
+        con.execute("""
+            INSERT INTO trades
+            (symbol, side, price, qty, fee, pnl, time)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (
+            position["symbol"],
+            "SATIŞ - " + reason,
+            price,
+            position["qty"],
+            sell_fee,
+            pnl,
+            datetime.now(timezone.utc).isoformat()
+        ))
+
+    return True
+
+
+# --------------------------------------------------
+# BINANCE VERİSİ - ALTERNATİF ADRESLER
+# --------------------------------------------------
+
+def api_get(path, params=None, timeout=12):
+    errors = []
+
+    for base in BASE_URLS:
+        try:
+            response = session.get(
+                base + path,
+                params=params,
+                timeout=timeout
+            )
+            response.raise_for_status()
+            return response.json()
+        except Exception as e:
+            errors.append(f"{base}: {str(e)[:120]}")
+
+    raise RuntimeError(
+        "Binance veri adreslerine erişilemedi. "
+        + " | ".join(errors)
     )
-    r.raise_for_status()
-    return {
-        x["symbol"]: float(x["price"])
-        for x in r.json()
-    }
 
-@st.cache_data(ttl=900)
-def get_top_coins():
-    info = requests.get(
-        API + "/api/v3/exchangeInfo",
-        timeout=25
-    ).json()
 
-    allowed = {
-        x["symbol"] for x in info["symbols"]
-        if x["status"] == "TRADING"
-        and x["quoteAsset"] == "USDT"
-        and x.get("isSpotTradingAllowed", True)
-    }
+def get_market_list():
+    data = api_get("/api/v3/ticker/24hr")
 
-    excluded = {
-        "USDT", "USDC", "FDUSD", "TUSD",
-        "DAI", "BUSD", "EUR", "TRY",
-        "BRL", "GBP", "AUD", "USDP"
-    }
+    excluded = (
+        "USDC", "FDUSD", "TUSD", "USDP", "DAI",
+        "USDE", "EUR", "TRY", "BRL", "GBP",
+        "BUSD", "UST", "PAX"
+    )
 
-    tickers = requests.get(
-        API + "/api/v3/ticker/24hr",
-        timeout=25
-    ).json()
+    coins = []
 
-    rows = []
-
-    for t in tickers:
-        symbol = t["symbol"]
-
-        if symbol not in allowed:
-            continue
+    for item in data:
+        symbol = item.get("symbol", "")
 
         if not symbol.endswith("USDT"):
             continue
 
-        if symbol[:-4] in excluded:
+        base = symbol[:-4]
+
+        if any(base.endswith(x) for x in excluded):
             continue
 
         try:
-            volume = float(t["quoteVolume"])
-            change = float(t["priceChangePercent"])
-            rows.append((symbol, volume, change))
-        except (ValueError, KeyError):
-            pass
+            quote_volume = float(item.get("quoteVolume", 0))
+            price = float(item.get("lastPrice", 0))
+        except (TypeError, ValueError):
+            continue
 
-    rows.sort(key=lambda x: x[1], reverse=True)
-    return rows[:150]
+        if quote_volume <= 0 or price <= 0:
+            continue
 
-@st.cache_data(ttl=900)
-def get_candles(symbol, interval):
-    r = requests.get(
-        API + "/api/v3/klines",
-        params={
+        coins.append({
+            "symbol": symbol,
+            "price": price,
+            "volume": quote_volume,
+            "change": float(item.get("priceChangePercent", 0))
+        })
+
+    coins.sort(key=lambda x: x["volume"], reverse=True)
+    return coins[:MAX_COINS]
+
+
+def get_price_map():
+    data = api_get("/api/v3/ticker/price")
+    return {
+        x["symbol"]: float(x["price"])
+        for x in data
+        if x.get("symbol", "").endswith("USDT")
+    }
+
+
+def get_candles(symbol, interval, limit=220):
+    data = api_get(
+        "/api/v3/klines",
+        {
             "symbol": symbol,
             "interval": interval,
-            "limit": 230
-        },
-        timeout=20
+            "limit": limit
+        }
     )
-    r.raise_for_status()
 
     columns = [
         "time", "open", "high", "low", "close",
-        "volume", "close_time", "qv", "trades",
-        "tb", "tq", "ignore"
+        "volume", "close_time", "quote_volume",
+        "trades", "taker_buy_base",
+        "taker_buy_quote", "ignore"
     ]
 
-    df = pd.DataFrame(r.json(), columns=columns)
+    df = pd.DataFrame(data, columns=columns)
 
     for col in ["open", "high", "low", "close", "volume"]:
-        df[col] = pd.to_numeric(df[col])
+        df[col] = pd.to_numeric(df[col], errors="coerce")
 
     return df
 
-def indicators(df):
-    if len(df) < 205:
-        return None
 
-    x = df.copy()
+# --------------------------------------------------
+# TEKNİK GÖSTERGELER
+# --------------------------------------------------
 
-    c = x["close"]
-    h = x["high"]
-    l = x["low"]
+def add_indicators(df):
+    df = df.copy()
 
-    x["ema20"] = c.ewm(span=20, adjust=False).mean()
-    x["ema50"] = c.ewm(span=50, adjust=False).mean()
-    x["ema200"] = c.ewm(span=200, adjust=False).mean()
+    close = df["close"]
+    high = df["high"]
+    low = df["low"]
+    volume = df["volume"]
 
-    delta = c.diff()
+    df["ema20"] = close.ewm(span=20, adjust=False).mean()
+    df["ema50"] = close.ewm(span=50, adjust=False).mean()
+    df["ema200"] = close.ewm(span=200, adjust=False).mean()
 
-    gain = delta.clip(lower=0).ewm(
-        alpha=1/14, adjust=False
+    delta = close.diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+
+    avg_gain = gain.ewm(
+        alpha=1/14, adjust=False, min_periods=14
+    ).mean()
+    avg_loss = loss.ewm(
+        alpha=1/14, adjust=False, min_periods=14
     ).mean()
 
-    loss = (-delta.clip(upper=0)).ewm(
-        alpha=1/14, adjust=False
-    ).mean()
+    rs = avg_gain / avg_loss.replace(0, np.nan)
+    df["rsi"] = 100 - (100 / (1 + rs))
+    df["rsi"] = df["rsi"].fillna(50)
 
-    rs = gain / loss.replace(0, np.nan)
-    x["rsi"] = 100 - (100 / (1 + rs))
-
-    prev = c.shift(1)
+    prev_close = close.shift(1)
 
     tr = pd.concat([
-        h-l,
-        (h-prev).abs(),
-        (l-prev).abs()
+        high - low,
+        (high - prev_close).abs(),
+        (low - prev_close).abs()
     ], axis=1).max(axis=1)
 
-    atr = tr.ewm(
-        alpha=1/14, adjust=False
-    ).mean()
+    up_move = high.diff()
+    down_move = -low.diff()
 
-    up = h.diff()
-    down = -l.diff()
-
-    plus = up.where(
-        (up > down) & (up > 0), 0
+    plus_dm = pd.Series(
+        np.where(
+            (up_move > down_move) & (up_move > 0),
+            up_move, 0
+        ), index=df.index
     )
 
-    minus = down.where(
-        (down > up) & (down > 0), 0
+    minus_dm = pd.Series(
+        np.where(
+            (down_move > up_move) & (down_move > 0),
+            down_move, 0
+        ), index=df.index
     )
 
-    pdi = 100 * plus.ewm(
+    atr = tr.ewm(alpha=1/14, adjust=False).mean()
+    plus_di = 100 * plus_dm.ewm(
         alpha=1/14, adjust=False
     ).mean() / atr.replace(0, np.nan)
 
-    mdi = 100 * minus.ewm(
+    minus_di = 100 * minus_dm.ewm(
         alpha=1/14, adjust=False
     ).mean() / atr.replace(0, np.nan)
 
-    dx = 100 * (pdi-mdi).abs() / (
-        pdi+mdi
-    ).replace(0, np.nan)
+    dx = (
+        (plus_di - minus_di).abs()
+        / (plus_di + minus_di).replace(0, np.nan)
+    ) * 100
 
-    x["adx"] = dx.ewm(
+    df["adx"] = dx.ewm(
         alpha=1/14, adjust=False
-    ).mean()
+    ).mean().fillna(0)
 
-    x["pdi"] = pdi
-    x["mdi"] = mdi
+    df["pdi"] = plus_di.fillna(0)
+    df["mdi"] = minus_di.fillna(0)
 
-    x["vol_avg"] = x["volume"].rolling(20).mean()
-    x["vol_ratio"] = x["volume"] / x["vol_avg"].replace(0, np.nan)
+    df["volume_avg"] = volume.rolling(20).mean()
+    df["volume_ratio"] = (
+        volume / df["volume_avg"].replace(0, np.nan)
+    ).fillna(0)
 
-    return x
+    return df
 
-def analyze(symbol):
+
+# --------------------------------------------------
+# SİNYAL MANTIĞI
+# Günlük yön + 4 saat teyit + 1 saat giriş
+# --------------------------------------------------
+
+def analyze_coin(coin):
+    symbol = coin["symbol"]
+
     try:
-        daily = indicators(get_candles(symbol, "1d"))
-        four = indicators(get_candles(symbol, "4h"))
-        hourly = indicators(get_candles(symbol, "1h"))
+        daily = add_indicators(get_candles(symbol, "1d"))
+        four_h = add_indicators(get_candles(symbol, "4h"))
+        one_h = add_indicators(get_candles(symbol, "1h"))
 
-        if daily is None or four is None or hourly is None:
-            return None
-
-        # Son tamamlanmış mum
         d = daily.iloc[-2]
-        h4 = four.iloc[-2]
-        h1 = hourly.iloc[-2]
+        h4 = four_h.iloc[-2]
+        h1 = one_h.iloc[-2]
 
-        daily_ok = (
-            d.close > d.ema200
-            and d.ema20 > d.ema50
+        daily_up = (
+            d["close"] > d["ema50"]
+            and d["ema50"] > d["ema200"]
         )
 
-        four_ok = (
-            h4.close > h4.ema50
-            and h4.ema20 > h4.ema50
+        four_h_up = (
+            h4["close"] > h4["ema20"]
+            and h4["ema20"] > h4["ema50"]
+            and h4["rsi"] >= 50
+            and h4["pdi"] > h4["mdi"]
         )
 
-        hourly_ok = (
-            h1.close > h1.ema20
-            and h1.ema20 > h1.ema50
-            and 50 <= h1.rsi <= 68
-            and h1.adx >= 18
-            and h1.pdi > h1.mdi
-            and h1.vol_ratio >= 0.8
+        hourly_entry = (
+            h1["close"] > h1["ema20"]
+            and h1["rsi"] >= 50
+            and h1["rsi"] <= 72
+            and h1["adx"] >= 18
+            and h1["pdi"] > h1["mdi"]
+            and h1["volume_ratio"] >= 0.8
         )
 
-        if daily_ok and four_ok and hourly_ok:
+        signal = "BEKLE"
+
+        if daily_up and four_h_up and hourly_entry:
             signal = "ALIM ADAYI"
-        elif not daily_ok:
-            signal = "RİSKLİ"
-        else:
-            signal = "BEKLE / TEYİT"
+        elif daily_up and four_h_up:
+            signal = "TEYİT BEKLE"
 
         return {
             "Coin": symbol,
-            "Sinyal": signal,
-            "Analiz fiyatı": float(h1.close),
-            "RSI": float(h1.rsi),
-            "ADX": float(h1.adx),
-            "Hacim oranı": float(h1.vol_ratio)
+            "Fiyat": coin["price"],
+            "24s Değişim %": coin["change"],
+            "24s Hacim (USDT)": coin["volume"],
+            "Günlük Yön": "YUKARI" if daily_up else "ZAYIF",
+            "4s Teyit": "VAR" if four_h_up else "YOK",
+            "1s RSI": round(float(h1["rsi"]), 1),
+            "1s ADX": round(float(h1["adx"]), 1),
+            "Hacim Oranı": round(float(h1["volume_ratio"]), 2),
+            "Sinyal": signal
         }
 
     except Exception:
         return None
 
-def open_demo(symbol, price, allocation, max_positions):
-    account = get_account()
-    positions = get_positions()
 
-    if any(p["symbol"] == symbol for p in positions):
-        return False
+# --------------------------------------------------
+# ARAYÜZ
+# --------------------------------------------------
 
-    if len(positions) >= max_positions:
-        return False
+init_db()
 
-    if account["cash"] < 10:
-        return False
+st.title("🟢 DEMO V2 - BINANCE SPOT")
+st.caption(
+    "Sanal otomatik al-sat sistemi | Kaldıraçsız | "
+    "Gerçek emir göndermez"
+)
 
-    with connect() as con:
-        old = con.execute(
-            "SELECT last_entry FROM cooldown WHERE symbol=?",
-            (symbol,)
-        ).fetchone()
+with st.sidebar:
+    st.header("Demo ayarları")
 
-    if old and time.time() - old["last_entry"] < 4 * 3600:
-        return False
-
-    budget = min(
-        account["cash"],
-        account["cash"] * allocation / 100
+    allocation = st.slider(
+        "Her işlemde kullanılacak nakit %",
+        min_value=5,
+        max_value=30,
+        value=10,
+        step=1
     )
 
-    qty = budget / (price * (1 + FEE))
-    cost = qty * price * (1 + FEE)
+    max_positions = st.slider(
+        "Maksimum açık pozisyon",
+        min_value=1,
+        max_value=20,
+        value=8
+    )
 
-    if cost > account["cash"] or qty <= 0:
-        return False
+    st.markdown("**Stop-loss:** -%3")
+    st.markdown("**Komisyon:** alış %0,10 + satış %0,10")
+    st.markdown("**Coin sayısı:** İlk 150")
 
-    stop = price * (1 - STOP_PERCENT)
-    now = datetime.now().isoformat()
+    bot_on = st.toggle(
+        "Otomatik demo alım",
+        value=False
+    )
 
-    with connect() as con:
-        con.execute(
-            "UPDATE account SET cash=cash-? WHERE id=1",
-            (cost,)
-        )
+    st.caption(
+        "Bot yalnızca bu sayfa açıkken ve yenilendiğinde "
+        "işlem kontrolü yapar."
+    )
 
-        con.execute("""
-            INSERT INTO positions
-            (symbol, qty, entry, cost, stop, opened)
-            VALUES (?, ?, ?, ?, ?, ?)
-        """, (symbol, qty, price, cost, stop, now))
+refresh = st.button("🔄 Şimdi yenile ve tara", type="primary")
 
-        con.execute("""
-            INSERT INTO cooldown(symbol,last_entry)
-            VALUES (?,?)
-            ON CONFLICT(symbol)
-            DO UPDATE SET last_entry=excluded.last_entry
-        """, (symbol, time.time()))
+cash = get_cash()
+positions = get_positions()
 
-    return True
-
-def close_demo(position, price, reason):
-    qty = position["qty"]
-    proceeds = qty * price * (1 - FEE)
-    cost = position["cost"]
-    pnl = proceeds - cost
-    now = datetime.now().isoformat()
-
-    with connect() as con:
-        con.execute(
-            "UPDATE account SET cash=cash+? WHERE id=1",
-            (proceeds,)
-        )
-
-        con.execute("""
-            INSERT INTO trades
-            (symbol, entry, exit, qty, pnl, reason, opened, closed)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            position["symbol"],
-            position["entry"],
-            price,
-            qty,
-            pnl,
-            reason,
-            position["opened"],
-            now
-        ))
-
-        con.execute(
-            "DELETE FROM positions WHERE id=?",
-            (position["id"],)
-        )
-
-def check_stops(prices):
-    for p in get_positions():
-        price = prices.get(p["symbol"])
-
-        if price is not None and price <= p["stop"]:
-            close_demo(p, price, "STOP -3%")
-
-# -------------------- AYARLAR --------------------
-
-st.sidebar.header("Demo ayarları")
-
-allocation = st.sidebar.slider(
-    "Her işlemde kullanılacak nakit %",
-    5, 30, 10, 5
-)
-
-max_positions = st.sidebar.slider(
-    "Maksimum açık pozisyon",
-    1, 20, 8
-)
-
-st.sidebar.write("Stop-loss: -%3")
-st.sidebar.write("Komisyon: alış %0,10 + satış %0,10")
-st.sidebar.write("Coin sayısı: İlk 150")
-
-# -------------------- VERİ --------------------
+# --------------------------------------------------
+# VERİ AL
+# --------------------------------------------------
 
 try:
-    prices = get_prices()
-    universe = get_top_coins()
+    if refresh or "market_data" not in st.session_state:
+        with st.spinner("Binance verileri alınıyor..."):
+            st.session_state.market_data = get_market_list()
+            st.session_state.price_map = get_price_map()
+
+    market = st.session_state.market_data
+    prices = st.session_state.price_map
+
 except Exception as e:
     st.error(f"Binance verisi alınamadı: {e}")
+    st.info(
+        "Bu hata veri sağlayıcısına erişimle ilgilidir. "
+        "Demo hesabındaki sanal bakiye ve kayıtlar korunur."
+    )
     st.stop()
 
-check_stops(prices)
 
-# -------------------- TARAMA --------------------
+# --------------------------------------------------
+# AÇIK POZİSYONLARI KONTROL ET
+# --------------------------------------------------
 
-@st.cache_data(ttl=900)
-def scan_market(universe):
+for position in get_positions():
+    current_price = prices.get(position["symbol"])
+
+    if current_price is None:
+        continue
+
+    stop_price = position["entry"] * (1 - STOP_LOSS)
+
+    if current_price <= stop_price:
+        close_position(
+            position,
+            current_price,
+            "STOP-LOSS"
+        )
+
+
+# --------------------------------------------------
+# COIN TARAMA
+# --------------------------------------------------
+
+if refresh or "scan_results" not in st.session_state:
     results = []
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        futures = {
-            pool.submit(analyze, row[0]): row
-            for row in universe
-        }
+    progress = st.progress(0)
+    status = st.empty()
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = [
+            executor.submit(analyze_coin, coin)
+            for coin in market
+        ]
+
+        total = len(futures)
+        completed = 0
 
         for future in as_completed(futures):
             result = future.result()
+            completed += 1
 
             if result:
-                symbol, volume, change = futures[future]
-                result["24s değişim %"] = change
-                result["24s hacim USDT"] = volume
                 results.append(result)
 
-    return pd.DataFrame(results)
+            progress.progress(completed / total)
+            status.text(
+                f"Tarama: {completed}/{total} coin"
+            )
 
-with st.spinner("İlk 150 coin taranıyor..."):
-    scan = scan_market(tuple(universe))
+    progress.empty()
+    status.empty()
 
-# -------------------- ROBOT --------------------
+    st.session_state.scan_results = results
 
-account = get_account()
-positions = get_positions()
+results = st.session_state.scan_results
+scan_df = pd.DataFrame(results)
 
-c1, c2, c3 = st.columns(3)
-c1.metric("Sanal bakiye", f"{account['cash']:.2f} USDT")
-c2.metric("Açık pozisyon", len(positions))
-c3.metric(
-    "Robot",
-    "AÇIK" if account["bot"] else "KAPALI"
-)
+# --------------------------------------------------
+# OTOMATİK DEMO ALIM
+# --------------------------------------------------
 
-if account["bot"]:
-    if st.button("Robotu durdur"):
-        set_bot(False)
-        st.rerun()
-else:
-    if st.button("Otomatik al-satı başlat"):
-        set_bot(True)
-        st.rerun()
+if bot_on and not scan_df.empty:
+    open_symbols = {
+        p["symbol"] for p in get_positions()
+    }
 
-# Otomatik sanal alım
-if account["bot"] and not scan.empty:
-    bought = []
+    candidates = scan_df[
+        scan_df["Sinyal"] == "ALIM ADAYI"
+    ].sort_values(
+        by=["1s ADX", "Hacim Oranı"],
+        ascending=False
+    )
 
-    for _, row in scan.iterrows():
-        if row["Sinyal"] != "ALIM ADAYI":
+    for _, row in candidates.iterrows():
+        current_positions = get_positions()
+
+        if len(current_positions) >= max_positions:
+            break
+
+        if row["Coin"] in open_symbols:
             continue
 
-        live_price = prices.get(row["Coin"])
+        current_price = prices.get(row["Coin"], row["Fiyat"])
 
-        if live_price and open_demo(
+        ok, message = open_position(
             row["Coin"],
-            live_price,
-            allocation,
-            max_positions
-        ):
-            bought.append(row["Coin"])
+            current_price,
+            allocation
+        )
 
-    if bought:
-        st.success("Sanal alım: " + ", ".join(bought))
+        if ok:
+            open_symbols.add(row["Coin"])
 
-# -------------------- AÇIK POZİSYONLAR --------------------
 
-st.subheader("Açık pozisyonlar")
+# --------------------------------------------------
+# HESAP ÖZETİ
+# --------------------------------------------------
 
+cash = get_cash()
 positions = get_positions()
 
-if positions:
-    rows = []
+total_position_value = 0
+unrealized_pnl = 0
 
-    for p in positions:
-        live = prices.get(p["symbol"], p["entry"])
-        estimated = p["qty"] * live * (1-FEE) - p["cost"]
+position_rows = []
 
-        rows.append({
-            "Coin": p["symbol"],
-            "Alış": p["entry"],
-            "Anlık": live,
-            "Stop": p["stop"],
-            "Tahmini K/Z": estimated
-        })
+for p in positions:
+    current_price = prices.get(p["symbol"], p["entry"])
+    market_value = p["qty"] * current_price
+    pnl = market_value * (1 - COMMISSION) - p["cost"]
 
-    st.dataframe(
-        pd.DataFrame(rows),
-        use_container_width=True,
-        hide_index=True
-    )
+    total_position_value += market_value
+    unrealized_pnl += pnl
 
-    for p in positions:
-        live = prices.get(p["symbol"], p["entry"])
+    position_rows.append({
+        "Coin": p["symbol"],
+        "Giriş": p["entry"],
+        "Güncel": current_price,
+        "Stop": p["entry"] * (1 - STOP_LOSS),
+        "Miktar": p["qty"],
+        "Tahmini K/Z": pnl,
+        "Açılış": p["opened"][:19].replace("T", " ")
+    })
 
-        col1, col2, col3 = st.columns([2, 2, 1])
-        col1.write(p["symbol"])
-        col2.write(f"{live:.8g} USDT")
+equity = cash + total_position_value
 
-        if col3.button("Demo sat", key=f"sell_{p['id']}"):
-            close_demo(p, live, "MANUEL SATIŞ")
-            st.rerun()
-else:
-    st.info("Açık sanal pozisyon yok.")
+st.divider()
+st.subheader("💰 Demo hesap")
 
-# -------------------- TARAMA SONUÇLARI --------------------
-
-st.subheader("İlk 150 coin tarama sonuçları")
-
-if not scan.empty:
-    st.dataframe(
-        scan.round(3),
-        use_container_width=True,
-        hide_index=True
-    )
-
-    st.write(
-        "Alım adayı:",
-        int((scan["Sinyal"] == "ALIM ADAYI").sum())
-    )
-else:
-    st.warning("Analiz edilebilir coin bulunamadı.")
-
-# -------------------- İŞLEM GEÇMİŞİ --------------------
-
-st.subheader("Kapanan işlemler")
-
-history = get_history()
-
-if history:
-    df = pd.DataFrame(history)
-
-    total_pnl = df["pnl"].sum()
-    win_rate = (df["pnl"] > 0).mean() * 100
-
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Toplam K/Z", f"{total_pnl:.2f} USDT")
-    c2.metric("Başarı oranı", f"{win_rate:.1f}%")
-    c3.metric("İşlem sayısı", len(df))
-
-    st.dataframe(
-        df,
-        use_container_width=True,
-        hide_index=True
-    )
-else:
-    st.info("Henüz kapanan işlem yok.")
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Kullanılabilir nakit", f"{cash:,.2f} USDT")
+c2.metric("Açık pozisyon", len(positions))
+c3.metric("Açık pozisyon K/Z", f"{unrealized_pnl:+,.2f} USDT")
+c4.metric("Toplam hesap değeri", f"{equity:,.2f} USDT")
 
 st.caption(
-    "Bu sistem yalnızca sanal işlem yapar. Stop kontrolü yaklaşık "
-    "30 saniyelik yenileme döngüsünde gerçekleşir. Fiyat boşluklarında "
-    "satış stop seviyesinden daha aşağıda olabilir. Uygulama kapalıyken "
-    "otomasyon çalışmaz. Bulut veritabanı kalıcılığı garanti edilmez."
+    f"Başlangıç sanal bakiye: {INITIAL_BALANCE:.2f} USDT | "
+    f"Toplam hesap değeri = nakit + açık pozisyonların güncel değeri"
+)
+
+# --------------------------------------------------
+# AÇIK POZİSYONLAR
+# --------------------------------------------------
+
+st.divider()
+st.subheader("📌 Açık pozisyonlar")
+
+if position_rows:
+    st.dataframe(
+        pd.DataFrame(position_rows),
+        use_container_width=True,
+        hide_index=True
+    )
+
+    st.caption(
+        "Stop seviyesi giriş fiyatının %3 altındadır. "
+        "Hızlı fiyat hareketlerinde simüle satış stop fiyatından "
+        "daha aşağıda gerçekleşebilir."
+    )
+else:
+    st.info("Şu anda açık demo pozisyon yok.")
+
+
+# --------------------------------------------------
+# TARAMA SONUÇLARI
+# --------------------------------------------------
+
+st.divider()
+st.subheader("🔎 İlk 150 coin taraması")
+
+if not scan_df.empty:
+    signal_filter = st.selectbox(
+        "Sinyal filtresi",
+        ["Tümü", "ALIM ADAYI", "TEYİT BEKLE", "BEKLE"]
+    )
+
+    shown_df = scan_df.copy()
+
+    if signal_filter != "Tümü":
+        shown_df = shown_df[
+            shown_df["Sinyal"] == signal_filter
+        ]
+
+    st.dataframe(
+        shown_df.sort_values(
+            by="24s Hacim (USDT)",
+            ascending=False
+        ),
+        use_container_width=True,
+        hide_index=True
+    )
+
+    csv = scan_df.to_csv(
+        index=False
+    ).encode("utf-8-sig")
+
+    st.download_button(
+        "📥 Tarama sonuçlarını CSV indir",
+        data=csv,
+        file_name="demo_v2_tarama.csv",
+        mime="text/csv"
+    )
+else:
+    st.warning(
+        "Tarama sonucu bulunamadı. Yeniden taramayı deneyebilirsin."
+    )
+
+
+# --------------------------------------------------
+# İŞLEM GEÇMİŞİ
+# --------------------------------------------------
+
+st.divider()
+st.subheader("📜 Demo işlem geçmişi")
+
+trades = get_trades()
+
+if trades:
+    trade_df = pd.DataFrame(
+        trades,
+        columns=[
+            "Zaman", "Coin", "İşlem",
+            "Fiyat", "Miktar", "Komisyon", "Gerçekleşen K/Z"
+        ]
+    )
+
+    st.dataframe(
+        trade_df,
+        use_container_width=True,
+        hide_index=True
+    )
+else:
+    st.info("Henüz demo işlem yapılmadı.")
+
+
+st.divider()
+st.caption(
+    "Demo V2 | Spot işlem | Kaldıraç yok | Short yok | "
+    "Martingale yok | Gerçek emir yok"
 )
