@@ -709,6 +709,7 @@ st.caption(
 st.divider()
 st.subheader("📌 Açık pozisyonlar")
 
+
 if position_rows:
     st.dataframe(
         pd.DataFrame(position_rows),
@@ -716,9 +717,208 @@ if position_rows:
         hide_index=True
     )
 
+    st.markdown("### Manuel pozisyon kapatma")
+
+    for p in get_positions():
+        col1, col2, col3 = st.columns([3, 2, 2])
+
+        with col1:
+            st.write(f"**{p['symbol']}**")
+
+        with col2:
+            st.write(f"Giriş: {p['entry']:.6f}")
+
+        with col3:
+            if st.button(
+                f"MANUEL SAT - {p['symbol']}",
+                key=f"manual_sell_{p['symbol']}"
+            ):
+                current_price = prices.get(p["symbol"])
+
+                if current_price is None:
+                    st.error("Güncel fiyat alınamadı. Yenilemeyi dene.")
+                else:
+                    close_position(p, current_price, "MANUEL")
+                    st.success(
+                        f"{p['symbol']} sanal olarak satıldı."
+                    )
+                    st.rerun()
+
     st.caption(
         "Stop seviyesi giriş fiyatının %3 altındadır. "
-        "Hızlı fiyat hareketlerinde simüle satış stop fiyatından "
+        "Hızlı fiyat hareketlerinde satış stop fiyatından "
+        "daha aşağıda gerçekleşebilir."
+    )
+else:
+    st.info("Şu anda açık demo pozisyon yok.")
+
+if position_rows:
+    st.dataframe(
+        pd.DataFrame(position_rows),
+        use_container_width=True,
+        hide_index=True
+    )
+
+    st.markdown("### Manuel pozisyon kapatma")
+
+    for p in get_positions():
+        col1, col2, col3 = st.columns([3, 2, 2])
+
+        with col1:
+            st.write(f"**{p['symbol']}**")
+
+        with col2:
+            st.write(f"Giriş: {p['entry']:.6f}")
+
+        with col3:
+            if st.button(
+                f"MANUEL SAT - {p['symbol']}",
+                key=f"manual_sell_{p['symbol']}"
+            ):
+                current_price = prices.get(p["symbol"])
+
+                if current_price is None:
+                    st.error("Güncel fiyat alınamadı. Yenilemeyi dene.")
+                else:
+                    close_position(p, current_price, "MANUEL")
+                    st.success(
+                        f"{p['symbol']} sanal olarak satıldı."
+                    )
+                    st.rerun()
+
+    st.caption(
+        "Stop seviyesi giriş fiyatının %3 altındadır. "
+        "Hızlı fiyat hareketlerinde satış stop fiyatından "
+        "daha aşağıda gerçekleşebilir."
+    )
+else:
+    st.info("Şu anda açık demo pozisyon yok.")
+
+if position_rows:
+    st.dataframe(
+        pd.DataFrame(position_rows),
+        use_container_width=True,
+        hide_index=True
+    )
+
+    st.markdown("### Manuel pozisyon kapatma")
+
+    for p in get_positions():
+        col1, col2, col3 = st.columns([3, 2, 2])
+
+        with col1:
+            st.write(f"**{p['symbol']}**")
+
+        with col2:
+            st.write(f"Giriş: {p['entry']:.6f}")
+
+        with col3:
+            if st.button(
+                f"MANUEL SAT - {p['symbol']}",
+                key=f"manual_sell_{p['symbol']}"
+            ):
+                current_price = prices.get(p["symbol"])
+
+                if current_price is None:
+                    st.error("Güncel fiyat alınamadı. Yenilemeyi dene.")
+                else:
+                    close_position(p, current_price, "MANUEL")
+                    st.success(
+                        f"{p['symbol']} sanal olarak satıldı."
+                    )
+                    st.rerun()
+
+    st.caption(
+        "Stop seviyesi giriş fiyatının %3 altındadır. "
+        "Hızlı fiyat hareketlerinde satış stop fiyatından "
+        "daha aşağıda gerçekleşebilir."
+    )
+else:
+    st.info("Şu anda açık demo pozisyon yok.")
+
+if position_rows:
+    st.dataframe(
+        pd.DataFrame(position_rows),
+        use_container_width=True,
+        hide_index=True
+    )
+
+    st.markdown("### Manuel pozisyon kapatma")
+
+    for p in get_positions():
+        col1, col2, col3 = st.columns([3, 2, 2])
+
+        with col1:
+            st.write(f"**{p['symbol']}**")
+
+        with col2:
+            st.write(f"Giriş: {p['entry']:.6f}")
+
+        with col3:
+            if st.button(
+                f"MANUEL SAT - {p['symbol']}",
+                key=f"manual_sell_{p['symbol']}"
+            ):
+                current_price = prices.get(p["symbol"])
+
+                if current_price is None:
+                    st.error("Güncel fiyat alınamadı. Yenilemeyi dene.")
+                else:
+                    close_position(p, current_price, "MANUEL")
+                    st.success(
+                        f"{p['symbol']} sanal olarak satıldı."
+                    )
+                    st.rerun()
+
+    st.caption(
+        "Stop seviyesi giriş fiyatının %3 altındadır. "
+        "Hızlı fiyat hareketlerinde satış stop fiyatından "
+        "daha aşağıda gerçekleşebilir."
+    )
+else:
+    st.info("Şu anda açık demo pozisyon yok.")
+
+else:
+    st.info("Şu anda açık demo pozisyon yok.")
+Python
+
+if position_rows:
+    st.dataframe(
+        pd.DataFrame(position_rows),
+        use_container_width=True,
+        hide_index=True
+    )
+
+    st.markdown("### Manuel pozisyon kapatma")
+
+    for p in get_positions():
+        col1, col2, col3 = st.columns([3, 2, 2])
+
+        with col1:
+            st.write(f"**{p['symbol']}**")
+
+        with col2:
+            st.write(f"Giriş: {p['entry']:.6f}")
+
+        with col3:
+            if st.button(
+                f"MANUEL SAT - {p['symbol']}",
+                key=f"manual_sell_{p['symbol']}"
+            ):
+                current_price = prices.get(p["symbol"])
+
+                if current_price is None:
+                    st.error("Güncel fiyat alınamadı. Yenilemeyi dene.")
+                else:
+                    close_position(p, current_price, "MANUEL")
+                    st.success(
+                        f"{p['symbol']} sanal olarak satıldı."
+                    )
+                    st.rerun()
+
+    st.caption(
+        "Stop seviyesi giriş fiyatının %3 altındadır. "
+        "Hızlı fiyat hareketlerinde satış stop fiyatından "
         "daha aşağıda gerçekleşebilir."
     )
 else:
